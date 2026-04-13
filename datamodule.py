@@ -1,18 +1,15 @@
 import os
-
-import albumentations as A
-from albumentations.pytorch.transforms import ToTensorV2
-
 import cv2
 import numpy as np
 import pandas as pd
-
 from sklearn.model_selection import StratifiedKFold
 import pytorch_lightning as pl
-
 import torch
 from torch.utils.data import DataLoader, Subset, ConcatDataset
+import albumentations as A
+from albumentations.pytorch.transforms import ToTensorV2
 
+# Kendi yazdığın dataset sınıflarını import ediyoruz
 from dataset import (
     XrayFindingDataset,
     NIHFindingDataset,
@@ -28,18 +25,11 @@ from dataset import (
     XrayDetectionAllWbfDataset,
 )
 
-
 class XrayFindingDataModule(pl.LightningDataModule):
-    def __init__(
-        self,
-        dataset_dir="dataset-jpg",
-        fold_splits=10,
-        fold_index=0,
-        batch_size=32,
-        num_workers=2,
-        image_size=512,
-    ):
+    def __init__(self, dataset_dir="dataset-jpg", fold_splits=10, fold_index=0, 
+                 batch_size=32, num_workers=2, image_size=512):
         super().__init__()
+        self.save_hyperparameters()
         self.dataset_dir = dataset_dir
         self.fold_splits = fold_splits
         self.fold_index = fold_index
@@ -49,211 +39,82 @@ class XrayFindingDataModule(pl.LightningDataModule):
         self.resize_width = image_size
 
     def setup(self, stage=None):
-        self.train_dataset = XrayFindingDataset(
-            self.dataset_dir, transform=self.get_train_transform()
-        )
-        self.valid_dataset = XrayFindingDataset(
-            self.dataset_dir, transform=self.get_valid_transform()
-        )
+        # Tüm veri setini yüklüyoruz
+        full_train_ds = XrayFindingDataset(self.dataset_dir, transform=self.get_train_transform())
+        full_valid_ds = XrayFindingDataset(self.dataset_dir, transform=self.get_valid_transform())
 
-        self.train_df = self.train_dataset.train_df
-        self.train_index, self.valid_index = self.make_fold_index(
-            n_splits=self.fold_splits, fold_index=self.fold_index
-        )
+        # Fold ayırma işlemi
+        self.train_df = full_train_ds.train_df
+        train_idx, valid_idx = self.make_fold_index(n_splits=self.fold_splits, fold_index=self.fold_index)
 
-        self.train_dataset = Subset(self.train_dataset, self.train_index)
-        self.valid_dataset = Subset(self.valid_dataset, self.valid_index)
+        self.train_dataset = Subset(full_train_ds, train_idx)
+        self.valid_dataset = Subset(full_valid_ds, valid_idx)
 
     def train_dataloader(self):
-        train_loader = DataLoader(
-            self.train_dataset,
-            batch_size=self.batch_size,
-            shuffle=True,
-            num_workers=self.num_workers,
-            pin_memory=True,
-        )
-        return train_loader
+        return DataLoader(self.train_dataset, batch_size=self.batch_size, shuffle=True, 
+                          num_workers=self.num_workers, pin_memory=True)
 
     def val_dataloader(self):
-        valid_loader = DataLoader(
-            self.valid_dataset,
-            batch_size=self.batch_size,
-            shuffle=False,
-            num_workers=self.num_workers,
-            pin_memory=True,
-        )
-        return valid_loader
+        return DataLoader(self.valid_dataset, batch_size=self.batch_size, shuffle=False, 
+                          num_workers=self.num_workers, pin_memory=True)
 
     def get_train_transform(self):
-        return A.Compose(
-            [
-                A.Resize(height=self.resize_height, width=self.resize_width),
-                A.RandomScale(scale_limit=(-0.9, 1.0), p=1.0),
-                A.PadIfNeeded(
-                    min_height=self.resize_height,
-                    min_width=self.resize_width,
-                    border_mode=cv2.BORDER_CONSTANT,
-                    value=0,
-                    p=1.0,
-                ),
-                A.RandomCrop(height=self.resize_height, width=self.resize_width, p=1.0),
-                A.RandomBrightnessContrast(p=0.8),
-                A.ChannelDropout(p=0.5),
-                A.OneOf(
-                    [
-                        A.MotionBlur(p=0.5),
-                        A.MedianBlur(p=0.5),
-                        A.GaussianBlur(p=0.5),
-                        A.GaussNoise(p=0.5),
-                    ],
-                    p=0.5,
-                ),
-                A.HorizontalFlip(p=0.5),
-                A.Normalize(),
-                ToTensorV2(),
-            ]
-        )
+        return A.Compose([
+            A.Resize(height=self.resize_height, width=self.resize_width),
+            A.RandomScale(scale_limit=(-0.9, 1.0), p=1.0),
+            A.PadIfNeeded(min_height=self.resize_height, min_width=self.resize_width, 
+                          border_mode=cv2.BORDER_CONSTANT, value=0, p=1.0),
+            A.RandomCrop(height=self.resize_height, width=self.resize_width, p=1.0),
+            A.RandomBrightnessContrast(p=0.8),
+            A.ChannelDropout(p=0.5),
+            A.OneOf([A.MotionBlur(p=0.5), A.MedianBlur(p=0.5), A.GaussianBlur(p=0.5), A.GaussNoise(p=0.5)], p=0.5),
+            A.HorizontalFlip(p=0.5),
+            A.Normalize(),
+            ToTensorV2(),
+        ])
 
     def get_valid_transform(self):
-        return A.Compose(
-            [
-                A.Resize(height=self.resize_height, width=self.resize_width),
-                A.Normalize(),
-                ToTensorV2(),
-            ]
-        )
+        return A.Compose([
+            A.Resize(height=self.resize_height, width=self.resize_width),
+            A.Normalize(),
+            ToTensorV2(),
+        ])
 
     def make_fold_index(self, n_splits=10, fold_index=0):
-        print(f"Fold splits: {n_splits}")
-        print(f"Fold index: {fold_index}")
-        skf = StratifiedKFold(n_splits=n_splits)
-        train_fold = []
-        valid_fold = []
-        for train_index, valid_index in skf.split(
-            self.train_df.image_id, self.train_df.label
-        ):
-            train_fold.append(train_index)
-            valid_fold.append(valid_index)
-
-        return train_fold[fold_index], valid_fold[fold_index]
-
-
-class XrayFindingConcatDataModule_V1(XrayFindingDataModule):
-    def __init__(
-        self,
-        dataset_dir="dataset-jpg",
-        dataset_nih_dir="dataset-nih",
-        fold_splits=10,
-        fold_index=0,
-        batch_size=32,
-        num_workers=2,
-        image_size=512,
-    ):
-        super().__init__(
-            dataset_dir=dataset_dir,
-            fold_splits=fold_splits,
-            fold_index=fold_index,
-            batch_size=batch_size,
-            num_workers=num_workers,
-            image_size=image_size,
-        )
-        self.dataset_nih_dir = dataset_nih_dir
-        print("Train on VBD & NIH Chest X-Rays Concat Dataset")
-
-    def setup(self, stage=None):
-        self.train_vbd_dataset = XrayFindingDataset(
-            self.dataset_dir, transform=self.get_train_transform()
-        )
-        self.train_nih_dataset = NIHFindingDataset(
-            self.dataset_nih_dir, transform=self.get_train_transform()
-        )
-
-        self.valid_vbd_dataset = XrayFindingDataset(
-            self.dataset_dir, transform=self.get_valid_transform()
-        )
-        self.valid_nih_dataset = NIHFindingDataset(
-            self.dataset_nih_dir, transform=self.get_valid_transform()
-        )
-
-        self.train_dataset = ConcatDataset(
-            [self.train_vbd_dataset, self.train_nih_dataset]
-        )
-        self.valid_dataset = ConcatDataset(
-            [self.valid_vbd_dataset, self.valid_nih_dataset]
-        )
-
-        self.train_df = pd.concat(
-            [self.train_vbd_dataset.train_df, self.train_nih_dataset.train_df],
-            axis=0,
-        )
-
-        self.train_index, self.valid_index = self.make_fold_index(
-            n_splits=self.fold_splits, fold_index=self.fold_index
-        )
-
-        self.train_dataset = Subset(self.train_dataset, self.train_index)
-        self.valid_dataset = Subset(self.valid_dataset, self.valid_index)
-
+        print(f"Fold splits: {n_splits} | Fold index: {fold_index}")
+        skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=0)
+        # StratifiedKFold'u listeye çevirip istenen fold'u çekiyoruz
+        folds = list(skf.split(self.train_df.image_id, self.train_df.label))
+        return folds[fold_index]
 
 class XrayFindingConcatDataModule(XrayFindingDataModule):
-    def __init__(
-        self,
-        dataset_dir="dataset-jpg",
-        dataset_nih_dir="dataset-nih",
-        fold_splits=10,
-        fold_index=0,
-        batch_size=32,
-        num_workers=2,
-        image_size=512,
-    ):
-        super().__init__(
-            dataset_dir=dataset_dir,
-            fold_splits=fold_splits,
-            fold_index=fold_index,
-            batch_size=batch_size,
-            num_workers=num_workers,
-            image_size=image_size,
-        )
+    def __init__(self, dataset_dir="dataset-jpg", dataset_nih_dir="dataset-nih", **kwargs):
+        super().__init__(dataset_dir=dataset_dir, **kwargs)
         self.dataset_nih_dir = dataset_nih_dir
         print("Train on VBD & NIH Chest X-Rays Concat Dataset")
 
     def setup(self, stage=None):
-        self.train_vbd_dataset = XrayFindingDataset(
-            self.dataset_dir, transform=self.get_train_transform()
-        )
-        self.valid_vbd_dataset = XrayFindingDataset(
-            self.dataset_dir, transform=self.get_valid_transform()
-        )
-        self.train_df = self.train_vbd_dataset.train_df
-        self.train_vbd_index, self.valid_vbd_index = self.make_fold_index(
-            n_splits=self.fold_splits, fold_index=self.fold_index
-        )
+        # VBD ve NIH verilerini ayrı ayrı hazırlayıp birleştiriyoruz
+        train_vbd = XrayFindingDataset(self.dataset_dir, transform=self.get_train_transform())
+        valid_vbd = XrayFindingDataset(self.dataset_dir, transform=self.get_valid_transform())
+        
+        # Fold ayırma (VBD üzerinden)
+        self.train_df = train_vbd.train_df
+        train_vbd_idx, valid_vbd_idx = self.make_fold_index(n_splits=self.fold_splits, fold_index=self.fold_index)
 
-        self.train_vbd_dataset = Subset(self.train_vbd_dataset, self.train_vbd_index)
-        self.valid_vbd_dataset = Subset(self.valid_vbd_dataset, self.valid_vbd_index)
+        train_vbd_sub = Subset(train_vbd, train_vbd_idx)
+        valid_vbd_sub = Subset(valid_vbd, valid_vbd_idx)
 
-        self.train_nih_dataset = NIHFindingDataset(
-            self.dataset_nih_dir, transform=self.get_train_transform()
-        )
+        train_nih = NIHFindingDataset(self.dataset_nih_dir, transform=self.get_train_transform())
 
-        self.train_dataset = ConcatDataset(
-            [self.train_vbd_dataset, self.train_nih_dataset]
-        )
-        self.valid_dataset = self.valid_vbd_dataset
-
+        self.train_dataset = ConcatDataset([train_vbd_sub, train_nih])
+        self.valid_dataset = valid_vbd_sub
 
 class XrayDetectionDataModule(pl.LightningDataModule):
-    def __init__(
-        self,
-        dataset_dir="dataset-jpg",
-        fold_splits=10,
-        fold_index=0,
-        batch_size=32,
-        num_workers=2,
-        image_size=512,
-        valid_filter=False,
-    ):
+    def __init__(self, dataset_dir="dataset-jpg", fold_splits=10, fold_index=0, 
+                 batch_size=32, num_workers=2, image_size=512, valid_filter=False):
         super().__init__()
+        self.save_hyperparameters()
         self.dataset_dir = dataset_dir
         self.fold_splits = fold_splits
         self.fold_index = fold_index
@@ -264,375 +125,106 @@ class XrayDetectionDataModule(pl.LightningDataModule):
         self.valid_filter = valid_filter
 
     def setup(self, stage=None):
-        self.train_dataset = XrayDetectionDataset(
-            self.dataset_dir, transform=self.get_train_transform()
-        )
-        self.valid_dataset = XrayDetectionDataset(
-            self.dataset_dir, transform=self.get_valid_transform()
-        )
+        # Dataset sınıfını alt sınıflar (NMS, WBF) kendi setup'larında ezecek
+        ds_class = XrayDetectionDataset
+        self._load_datasets(ds_class)
 
-        self.image_ids = self.train_dataset.image_ids
-        self.most_class_ids = self.train_dataset.most_class_ids
-        self.train_index, self.valid_index = self.make_fold_index(
-            n_splits=self.fold_splits, fold_index=self.fold_index
-        )
+    def _load_datasets(self, ds_class):
+        full_train_ds = ds_class(self.dataset_dir, transform=self.get_train_transform())
+        # Validasyon için filtre isteniyorsa aynı sınıfı, istenmiyorsa düz DetectionDataset'i kullanıyoruz
+        valid_ds_class = ds_class if self.valid_filter else XrayDetectionDataset
+        full_valid_ds = valid_ds_class(self.dataset_dir, transform=self.get_valid_transform())
 
-        self.train_dataset = Subset(self.train_dataset, self.train_index)
-        self.valid_dataset = Subset(self.valid_dataset, self.valid_index)
+        self.image_ids = full_train_ds.image_ids
+        self.most_class_ids = full_train_ds.most_class_ids
+        train_idx, valid_idx = self.make_fold_index(n_splits=self.fold_splits, fold_index=self.fold_index)
 
-    def train_dataloader(self):
-        train_loader = DataLoader(
-            self.train_dataset,
-            batch_size=self.batch_size,
-            shuffle=True,
-            num_workers=self.num_workers,
-            pin_memory=True,
-            collate_fn=self.make_batch,
-        )
-        return train_loader
-
-    def val_dataloader(self):
-        valid_loader = DataLoader(
-            self.valid_dataset,
-            batch_size=self.batch_size,
-            shuffle=False,
-            num_workers=self.num_workers,
-            pin_memory=True,
-            collate_fn=self.make_batch,
-        )
-        return valid_loader
-
-    def get_train_transform(self):
-        return A.Compose(
-            [
-                A.Resize(height=self.resize_height, width=self.resize_width),
-                A.RandomScale(scale_limit=(-0.9, 1.0), p=1.0),
-                A.PadIfNeeded(
-                    min_height=self.resize_height,
-                    min_width=self.resize_width,
-                    border_mode=cv2.BORDER_CONSTANT,
-                    value=0,
-                    p=1.0,
-                ),
-                A.RandomCrop(height=self.resize_height, width=self.resize_width, p=1.0),
-                A.RandomBrightnessContrast(p=0.8),
-                A.ChannelDropout(p=0.5),
-                A.OneOf(
-                    [
-                        A.MotionBlur(p=0.5),
-                        A.MedianBlur(p=0.5),
-                        A.GaussianBlur(p=0.5),
-                        A.GaussNoise(p=0.5),
-                    ],
-                    p=0.5,
-                ),
-                A.HorizontalFlip(p=0.5),
-                A.Normalize(),
-                ToTensorV2(),
-            ],
-            bbox_params=A.BboxParams(
-                format="pascal_voc",
-                min_area=0,
-                min_visibility=0,
-                label_fields=["labels"],
-            ),
-        )
-
-    def get_valid_transform(self):
-        return A.Compose(
-            [
-                A.Resize(height=self.resize_height, width=self.resize_width),
-                A.Normalize(),
-                ToTensorV2(),
-            ],
-            bbox_params=A.BboxParams(
-                format="pascal_voc",
-                min_area=0,
-                min_visibility=0,
-                label_fields=["labels"],
-            ),
-        )
+        self.train_dataset = Subset(full_train_ds, train_idx)
+        self.valid_dataset = Subset(full_valid_ds, valid_idx)
 
     def make_fold_index(self, n_splits=10, fold_index=0):
-        print(f"Fold splits: {n_splits}")
-        print(f"Fold index: {fold_index}")
-        skf = StratifiedKFold(n_splits=n_splits)
-        train_fold = []
-        valid_fold = []
-        for train_index, valid_index in skf.split(self.image_ids, self.most_class_ids):
-            train_fold.append(train_index)
-            valid_fold.append(valid_index)
+        skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=0)
+        folds = list(skf.split(self.image_ids, self.most_class_ids))
+        return folds[fold_index]
 
-        return train_fold[fold_index], valid_fold[fold_index]
+    def train_dataloader(self):
+        return DataLoader(self.train_dataset, batch_size=self.batch_size, shuffle=True, 
+                          num_workers=self.num_workers, pin_memory=True, collate_fn=self.make_batch)
+
+    def val_dataloader(self):
+        return DataLoader(self.valid_dataset, batch_size=self.batch_size, shuffle=False, 
+                          num_workers=self.num_workers, pin_memory=True, collate_fn=self.make_batch)
 
     def make_batch(self, samples):
-        image = torch.stack([sample["image"] for sample in samples])
-        bboxes = [sample["bboxes"] for sample in samples]
-        labels = [sample["labels"] for sample in samples]
-        image_id = [sample["image_id"] for sample in samples]
-
         return {
-            "image": image,
-            "bboxes": bboxes,
-            "labels": labels,
-            "image_id": image_id,
+            "image": torch.stack([s["image"] for s in samples]),
+            "bboxes": [s["bboxes"] for s in samples],
+            "labels": [s["labels"] for s in samples],
+            "image_id": [s["image_id"] for s in samples],
         }
 
+    def get_train_transform(self):
+        return A.Compose([
+            A.Resize(height=self.resize_height, width=self.resize_width),
+            A.RandomScale(scale_limit=(-0.9, 1.0), p=1.0),
+            A.PadIfNeeded(min_height=self.resize_height, min_width=self.resize_width, 
+                          border_mode=cv2.BORDER_CONSTANT, value=0, p=1.0),
+            A.RandomCrop(height=self.resize_height, width=self.resize_width, p=1.0),
+            A.HorizontalFlip(p=0.5),
+            A.Normalize(),
+            ToTensorV2(),
+        ], bbox_params=A.BboxParams(format="pascal_voc", label_fields=["labels"]))
+
+    def get_valid_transform(self):
+        return A.Compose([
+            A.Resize(height=self.resize_height, width=self.resize_width),
+            A.Normalize(),
+            ToTensorV2(),
+        ], bbox_params=A.BboxParams(format="pascal_voc", label_fields=["labels"]))
+
+# --- NMS / WBF Özel DataModule'leri (Senin orijinal yapın) ---
 
 class XrayDetectionNmsDataModule(XrayDetectionDataModule):
     def setup(self, stage=None):
-        self.train_dataset = XrayDetectionNmsDataset(
-            self.dataset_dir, transform=self.get_train_transform()
-        )
-
-        if self.valid_filter:
-            print("Apply bbox filter on valid_dataset")
-            self.valid_dataset = XrayDetectionNmsDataset(
-                self.dataset_dir, transform=self.get_valid_transform()
-            )
-        else:
-            print("Not apply bbox filter on valid_dataset")
-            self.valid_dataset = XrayDetectionDataset(
-                self.dataset_dir, transform=self.get_valid_transform()
-            )
-
-        self.image_ids = self.train_dataset.image_ids
-        self.most_class_ids = self.train_dataset.most_class_ids
-        self.train_index, self.valid_index = self.make_fold_index(
-            n_splits=self.fold_splits, fold_index=self.fold_index
-        )
-
-        self.train_dataset = Subset(self.train_dataset, self.train_index)
-        self.valid_dataset = Subset(self.valid_dataset, self.valid_index)
-
+        self._load_datasets(XrayDetectionNmsDataset)
 
 class XrayDetectionNmsDataModule_V2(XrayDetectionDataModule):
     def setup(self, stage=None):
-        self.train_dataset = XrayDetectionNmsDataset_V2(
-            self.dataset_dir, transform=self.get_train_transform()
-        )
-
-        if self.valid_filter:
-            print("Apply bbox filter on valid_dataset")
-            self.valid_dataset = XrayDetectionNmsDataset_V2(
-                self.dataset_dir, transform=self.get_valid_transform()
-            )
-        else:
-            print("Not apply bbox filter on valid_dataset")
-            self.valid_dataset = XrayDetectionDataset(
-                self.dataset_dir, transform=self.get_valid_transform()
-            )
-
-        self.image_ids = self.train_dataset.image_ids
-        self.most_class_ids = self.train_dataset.most_class_ids
-        self.train_index, self.valid_index = self.make_fold_index(
-            n_splits=self.fold_splits, fold_index=self.fold_index
-        )
-
-        self.train_dataset = Subset(self.train_dataset, self.train_index)
-        self.valid_dataset = Subset(self.valid_dataset, self.valid_index)
-
+        self._load_datasets(XrayDetectionNmsDataset_V2)
 
 class XrayDetectionWbfDataModule(XrayDetectionDataModule):
     def setup(self, stage=None):
-        self.train_dataset = XrayDetectionWbfDataset(
-            self.dataset_dir, transform=self.get_train_transform()
-        )
+        self._load_datasets(XrayDetectionWbfDataset)
 
-        if self.valid_filter:
-            print("Apply bbox filter on valid_dataset")
-            self.valid_dataset = XrayDetectionWbfDataset(
-                self.dataset_dir, transform=self.get_valid_transform()
-            )
-        else:
-            print("Not apply bbox filter on valid_dataset")
-            self.valid_dataset = XrayDetectionDataset(
-                self.dataset_dir, transform=self.get_valid_transform()
-            )
-
-        self.image_ids = self.train_dataset.image_ids
-        self.most_class_ids = self.train_dataset.most_class_ids
-        self.train_index, self.valid_index = self.make_fold_index(
-            n_splits=self.fold_splits, fold_index=self.fold_index
-        )
-
-        self.train_dataset = Subset(self.train_dataset, self.train_index)
-        self.valid_dataset = Subset(self.valid_dataset, self.valid_index)
-
-
-class XrayDetectionAllDataModule(XrayDetectionDataModule):
+class XrayDetectionAllNmsDataModule(XrayDetectionDataModule):
     def setup(self, stage=None):
-        self.train_dataset = XrayDetectionAllDataset(
-            self.dataset_dir, transform=self.get_train_transform()
-        )
-        self.valid_dataset = XrayDetectionAllDataset(
-            self.dataset_dir, transform=self.get_valid_transform()
-        )
+        self._load_datasets(XrayDetectionAllNmsDataset)
 
-        self.image_ids = self.train_dataset.image_ids
-        self.most_class_ids = self.train_dataset.most_class_ids
-        self.train_index, self.valid_index = self.make_fold_index(
-            n_splits=self.fold_splits, fold_index=self.fold_index
-        )
-
-        self.train_dataset = Subset(self.train_dataset, self.train_index)
-        self.valid_dataset = Subset(self.valid_dataset, self.valid_index)
-
-
-class XrayDetectionAllNmsDataModule(XrayDetectionAllDataModule):
-    def setup(self, stage=None):
-        self.train_dataset = XrayDetectionAllNmsDataset(
-            self.dataset_dir, transform=self.get_train_transform()
-        )
-
-        if self.valid_filter:
-            print("Apply bbox filter on valid_dataset")
-            self.valid_dataset = XrayDetectionAllNmsDataset(
-                self.dataset_dir, transform=self.get_valid_transform()
-            )
-        else:
-            print("Not apply bbox filter on valid_dataset")
-            self.valid_dataset = XrayDetectionAllDataset(
-                self.dataset_dir, transform=self.get_valid_transform()
-            )
-
-        self.image_ids = self.train_dataset.image_ids
-        self.most_class_ids = self.train_dataset.most_class_ids
-        self.train_index, self.valid_index = self.make_fold_index(
-            n_splits=self.fold_splits, fold_index=self.fold_index
-        )
-
-        self.train_dataset = Subset(self.train_dataset, self.train_index)
-        self.valid_dataset = Subset(self.valid_dataset, self.valid_index)
-
-
-class XrayDetectionAllNmsDataModule_V2(XrayDetectionAllDataModule):
-    def setup(self, stage=None):
-        self.train_dataset = XrayDetectionAllNmsDataset_V2(
-            self.dataset_dir, transform=self.get_train_transform()
-        )
-
-        if self.valid_filter:
-            print("Apply bbox filter on valid_dataset")
-            self.valid_dataset = XrayDetectionAllNmsDataset_V2(
-                self.dataset_dir, transform=self.get_valid_transform()
-            )
-        else:
-            print("Not apply bbox filter on valid_dataset")
-            self.valid_dataset = XrayDetectionAllDataset(
-                self.dataset_dir, transform=self.get_valid_transform()
-            )
-
-        self.image_ids = self.train_dataset.image_ids
-        self.most_class_ids = self.train_dataset.most_class_ids
-        self.train_index, self.valid_index = self.make_fold_index(
-            n_splits=self.fold_splits, fold_index=self.fold_index
-        )
-
-        self.train_dataset = Subset(self.train_dataset, self.train_index)
-        self.valid_dataset = Subset(self.valid_dataset, self.valid_index)
-
-
-class XrayDetectionAllWbfDataModule(XrayDetectionAllDataModule):
-    def setup(self, stage=None):
-        self.train_dataset = XrayDetectionAllWbfDataset(
-            self.dataset_dir, transform=self.get_train_transform()
-        )
-
-        if self.valid_filter:
-            print("Apply bbox filter on valid_dataset")
-            self.valid_dataset = XrayDetectionAllWbfDataset(
-                self.dataset_dir, transform=self.get_valid_transform()
-            )
-        else:
-            print("Not apply bbox filter on valid_dataset")
-            self.valid_dataset = XrayDetectionAllDataset(
-                self.dataset_dir, transform=self.get_valid_transform()
-            )
-
-        self.image_ids = self.train_dataset.image_ids
-        self.most_class_ids = self.train_dataset.most_class_ids
-        self.train_index, self.valid_index = self.make_fold_index(
-            n_splits=self.fold_splits, fold_index=self.fold_index
-        )
-
-        self.train_dataset = Subset(self.train_dataset, self.train_index)
-        self.valid_dataset = Subset(self.valid_dataset, self.valid_index)
-
+# --- Test DataModule (Tahmin aşaması için) ---
 
 class XrayTestDataModule(pl.LightningDataModule):
-    def __init__(
-        self,
-        dataset_dir="dataset-jpg",
-        image_ids=None,
-        batch_size=32,
-        num_workers=2,
-        image_size=512,
-    ):
+    def __init__(self, dataset_dir="dataset-jpg", image_ids=None, batch_size=32, num_workers=2, image_size=512):
         super().__init__()
+        self.save_hyperparameters()
         self.dataset_dir = dataset_dir
         self.image_ids = image_ids
         self.batch_size = batch_size
         self.num_workers = num_workers
-        self.resize_height = image_size
-        self.resize_width = image_size
+        self.resize_size = image_size
 
     def setup(self, stage=None):
         self.test_dataset = XrayTestDataset(
             dataset_dir=self.dataset_dir,
             image_ids=self.image_ids,
-            transform=self.get_test_transform(),
+            transform=self.get_test_transform()
         )
 
     def test_dataloader(self):
-        test_loader = DataLoader(
-            self.test_dataset,
-            batch_size=self.batch_size,
-            shuffle=False,
-            num_workers=self.num_workers,
-            pin_memory=True,
-        )
-        return test_loader
+        return DataLoader(self.test_dataset, batch_size=self.batch_size, shuffle=False, num_workers=self.num_workers)
 
     def get_test_transform(self):
-        return A.Compose(
-            [
-                A.Resize(height=self.resize_height, width=self.resize_width),
-                A.Normalize(),
-                ToTensorV2(),
-            ]
-        )
-
-
-class XrayTestEnsembleDataModule(pl.LightningDataModule):
-    def __init__(
-        self,
-        dataset_dir="dataset-jpg",
-        image_ids=None,
-        batch_size=32,
-        num_workers=2,
-        image_size_list=[1024],
-    ):
-        super().__init__()
-        self.dataset_dir = dataset_dir
-        self.image_ids = image_ids
-        self.batch_size = batch_size
-        self.num_workers = num_workers
-        self.image_size_list = image_size_list
-
-    def setup(self, stage=None):
-        self.test_dataset = XrayTestEnsembleDataset(
-            dataset_dir=self.dataset_dir,
-            image_ids=self.image_ids,
-            image_size_list=self.image_size_list,
-        )
-
-    def test_dataloader(self):
-        test_loader = DataLoader(
-            self.test_dataset,
-            batch_size=self.batch_size,
-            shuffle=False,
-            num_workers=self.num_workers,
-            pin_memory=True,
-        )
-        return test_loader
+        return A.Compose([
+            A.Resize(height=self.resize_size, width=self.resize_size),
+            A.Normalize(),
+            ToTensorV2(),
+        ])

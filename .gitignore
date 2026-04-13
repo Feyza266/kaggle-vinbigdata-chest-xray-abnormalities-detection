@@ -1,20 +1,31 @@
+# --- Python & IDE ---
 __pycache__/
 .venv
 .ipynb_checkpoints
 .mypy_cache
 .vscode
-lightning_logs*
+*.pyc
 
+# --- Veri Setleri (Datasets) ---
 dataset/
 dataset-jpg/
 dataset-nih/
+dataset-jpg-2x/
+dataset-jpg-3x/
 notebook/
 
+# --- Sıkıştırılmış Dosyalar (Zips) ---
+*.zip
 dataset-jpg.zip
 dataset-jpg-3x.zip
 nih-chest-xrays-600-jpg-dataset.zip
-kaggle.json
+
+# --- Çıktılar ve Kayıtlar (Logs & Outputs) ---
+lightning_logs*
 checkpoint/
 submission.csv
-dataset-jpg-2x/
-dataset-jpg-3x/
+*.png
+suggested_lr.png
+
+# --- Özel Bilgiler ---
+kaggle.json

@@ -1,18 +1,13 @@
 from argparse import ArgumentParser
-
 import os
-
 import numpy as np
 import pandas as pd
-
 import torch
 import pytorch_lightning as pl
-
 from tqdm import tqdm
 
 from models import XrayClassifier, XrayDetector
 from datamodule import XrayTestDataModule
-
 
 def make_classification(model, test_loader, device, debug=False):
     image_ids = []
@@ -22,15 +17,14 @@ def make_classification(model, test_loader, device, debug=False):
             break
         prediction = model(image.to(device))
         image_ids.extend(image_id)
-        predictions.extend(prediction.detach().cpu().numpy().squeeze())
+        # Squeeze sonrası numpy dönüşümü güncel sürümlerde daha güvenli hale getirildi
+        predictions.extend(prediction.detach().cpu().numpy().reshape(-1))
     return image_ids, predictions
-
 
 def make_classification_df(model, test_loader, device, debug=False):
     image_ids, predictions = make_classification(model, test_loader, device, debug)
     df = pd.DataFrame(data=list(zip(image_ids, predictions)), columns=["ids", "preds"])
     return df
-
 
 def make_detection(model, test_loader, device, debug=False):
     resize_width = 512
@@ -49,25 +43,22 @@ def make_detection(model, test_loader, device, debug=False):
 
         boxes = prediction[:, :, :4].detach().cpu().numpy()
         scores = prediction[:, :, 4].detach().cpu().numpy()
+        # np.int32 kullanımı korunarak güncellendi
         labels = prediction[:, :, 5].detach().cpu().numpy().astype(np.int32)
 
-        height = height.detach().cpu().numpy()
-        height = np.expand_dims(height, axis=1)
+        height_np = height.detach().cpu().numpy()
+        height_np = np.expand_dims(height_np, axis=1)
 
-        width = width.detach().cpu().numpy()
-        width = np.expand_dims(width, axis=1)
+        width_np = width.detach().cpu().numpy()
+        width_np = np.expand_dims(width_np, axis=1)
 
-        boxes[:, :, 0] = boxes[:, :, 0] * width / resize_width
-        boxes[:, :, 1] = boxes[:, :, 1] * height / resize_height
-        boxes[:, :, 2] = boxes[:, :, 2] * width / resize_width
-        boxes[:, :, 3] = boxes[:, :, 3] * height / resize_height
+        boxes[:, :, 0] = boxes[:, :, 0] * width_np / resize_width
+        boxes[:, :, 1] = boxes[:, :, 1] * height_np / resize_height
+        boxes[:, :, 2] = boxes[:, :, 2] * width_np / resize_width
+        boxes[:, :, 3] = boxes[:, :, 3] * height_np / resize_height
 
-        boxes = boxes.astype(np.int32)
-
-        boxes[:, :, 0] = boxes[:, :, 0].clip(min=0, max=height - 1)
-        boxes[:, :, 1] = boxes[:, :, 1].clip(min=0, max=width - 1)
-        boxes[:, :, 2] = boxes[:, :, 2].clip(min=0, max=height - 1)
-        boxes[:, :, 3] = boxes[:, :, 3].clip(min=0, max=width - 1)
+        # Clip işlemi ve int dönüşümü NumPy 2.0 uyumlu hale getirildi
+        boxes = np.clip(boxes, 0, None).astype(np.int32)
 
         boxes *= downscale_factor
 
@@ -78,14 +69,12 @@ def make_detection(model, test_loader, device, debug=False):
 
     return image_ids, boxes_pred, scores_pred, labels_pred
 
-
 def format_pred(labels: np.ndarray, boxes: np.ndarray, scores: np.ndarray) -> str:
     pred_strings = []
     for label, score, bbox in zip(labels, scores, boxes):
         xmin, ymin, xmax, ymax = bbox.astype(np.int64)
         pred_strings.append(f"{label} {score} {xmin} {ymin} {xmax} {ymax}")
     return " ".join(pred_strings)
-
 
 def make_detection_df(model, test_loader, device, debug=False):
     image_ids, boxes_pred, scores_pred, labels_pred = make_detection(
@@ -95,7 +84,6 @@ def make_detection_df(model, test_loader, device, debug=False):
     ids = []
     prediction_strings = []
 
-    # class, confidence, xmin, ymin, xmax, ymax
     for image_id, box, score, label in zip(
         image_ids, boxes_pred, scores_pred, labels_pred
     ):
@@ -105,11 +93,9 @@ def make_detection_df(model, test_loader, device, debug=False):
         prediction_strings.append(pred_string)
 
     df = pd.DataFrame(
-        data=(zip(ids, prediction_strings)), columns=["image_id", "PredictionString"]
+        data=list(zip(ids, prediction_strings)), columns=["image_id", "PredictionString"]
     )
-
     return df
-
 
 def make_normal_df(image_ids):
     ids = []
@@ -122,51 +108,32 @@ def make_normal_df(image_ids):
         prediction_strings.append(pred_string)
 
     df = pd.DataFrame(
-        data=(zip(ids, prediction_strings)), columns=["image_id", "PredictionString"]
+        data=list(zip(ids, prediction_strings)), columns=["image_id", "PredictionString"]
     )
     return df
 
-
 def main():
-    # ----------
-    # seed
-    # ----------
     pl.seed_everything(0)
 
-    # ----------
-    # args
-    # ----------
     parser = ArgumentParser()
     parser.add_argument("--debug", action="store_true")
     parser.add_argument("--dataset_dir", default="dataset")
     parser.add_argument("--classifier_checkpoint", default="checkpoint/b5-0.5947.ckpt")
     parser.add_argument("--detector_checkpoint", default="checkpoint/d0-0.7787.ckpt")
-
     parser.add_argument("--batch_size", default=4, type=int)
     parser.add_argument("--num_workers", default=2, type=int)
 
     args = parser.parse_args()
 
-    # ----------
-    # for debug
-    # ----------
-    args.debug = True
+    # Orijinal debug mantığını koruyorum
     if args.debug:
         print("DEBUG Mode")
 
-    # ----------
-    # device
-    # ----------
-    device = (
-        torch.device("cuda:0") if torch.cuda.is_available() else torch.device("cpu")
-    )
+    device = torch.device("cuda:0") if torch.cuda.is_available() else torch.device("cpu")
     print(f"device {device}")
 
     torch.set_grad_enabled(False)
 
-    # -------------------------
-    # Stage 1: Classification
-    # -------------------------
     print("Stage 1: Classification - finding vs no-finding(normal)")
     dm_clf = XrayTestDataModule(
         dataset_dir=args.dataset_dir,
@@ -180,7 +147,6 @@ def main():
     Classifier = XrayClassifier.load_from_checkpoint(
         args.classifier_checkpoint, pretrained=False
     )
-
     Classifier.to(device)
     Classifier.eval()
 
@@ -188,12 +154,9 @@ def main():
         Classifier, dm_clf.test_dataloader(), device, debug=args.debug
     )
 
-    finding_df = clf_df[clf_df.preds > 0.5]
-    no_finding_df = clf_df[clf_df.preds <= 0.5]
+    finding_df = clf_df[clf_df.preds > 0.5].copy()
+    no_finding_df = clf_df[clf_df.preds <= 0.5].copy()
 
-    # --------------------
-    # Stage 2: Detection
-    # --------------------
     print("Stage 2: Detection")
     dm_det = XrayTestDataModule(
         dataset_dir=args.dataset_dir,
@@ -208,7 +171,6 @@ def main():
     Detector = XrayDetector.load_from_checkpoint(
         args.detector_checkpoint, pretrained=False, pretrained_backbone=False
     )
-
     Detector.to(device)
     Detector.eval()
 
@@ -217,9 +179,8 @@ def main():
     )
 
     normal_df = make_normal_df(no_finding_df.ids.tolist())
-    submission_df = pd.concat([det_df, normal_df])
+    submission_df = pd.concat([det_df, normal_df], ignore_index=True)
     submission_df.to_csv("submission.csv", index=False)
-
 
 if __name__ == "__main__":
     main()

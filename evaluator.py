@@ -1,10 +1,10 @@
 import numpy as np
 import torch
+from typing import List, Dict, Any # Eksik importlar eklendi
 
-from effdet.evaluator import Evaluator, TfmEvaluator
+from effdet.evaluator import Evaluator
 import effdet.evaluation.detection_evaluator as tfm_eval
 from map_boxes import mean_average_precision_for_boxes
-
 
 class XrayEvaluator(Evaluator):
     def __init__(
@@ -24,6 +24,8 @@ class XrayEvaluator(Evaluator):
         self._eval_metric_name = self._evaluator._metric_names[0]
         self._dataset = dataset
         self.downconv = downconv
+        self.img_indices = []
+        self.predictions = []
 
     def reset(self):
         self._evaluator.clear()
@@ -47,6 +49,7 @@ class XrayEvaluator(Evaluator):
             }
             self._evaluator.add_single_ground_truth_image_info(img_idx, gt)
 
+            # Bbox formatı düzenlemesi (Orijinal mantık korundu)
             bbox = img_dets[:, 0:4] if self.pred_yxyx else img_dets[:, [1, 0, 3, 2]]
             det = dict(bbox=bbox, score=img_dets[:, 4], cls=img_dets[:, 5])
             self._evaluator.add_single_detected_image_info(img_idx, det)
@@ -74,15 +77,12 @@ class XrayEvaluator(Evaluator):
         ]
 
         if self.include_nofinding:
-            original_categories.append(
-                {"id": 14, "name": "No finding"},
-            )
+            original_categories.append({"id": 14, "name": "No finding"})
 
-        # change class label 0-index 0~13 to non-zero, 1-index 1~14
+        # Class label 1-index dönüşümü (Aynen korundu)
         categories = [
             {"id": cat["id"] + 1, "name": cat["name"]} for cat in original_categories
         ]
-
         return categories
 
 
@@ -92,21 +92,16 @@ class ZFTurboEvaluator(object):
         self.iou_thr = iou_thr
         self.include_nofinding = include_nofinding
         self.categories = self.get_categories()
-        self.det_ids: List[object] = []
-        self.det_list: List[object] = []
-        self.ann_boxes: List[object] = []
-        self.ann_labels: List[object] = []
+        self.det_ids: List[Any] = []
+        self.det_list: List[Any] = []
+        self.ann_boxes: List[Any] = []
+        self.ann_labels: List[Any] = []
 
     def add_predictions(self, detections, target):
-        img_idx = str(target["img_idx"])
-        img_idx = target["img_idx"]
-        boxes = target["bbox"]
-        labels = target["cls"]
-
-        self.det_ids.append(img_idx)
+        self.det_ids.append(target["img_idx"])
         self.det_list.append(detections)
-        self.ann_boxes.append(boxes)
-        self.ann_labels.append(labels)
+        self.ann_boxes.append(target["bbox"])
+        self.ann_labels.append(target["cls"])
 
     def reset(self):
         self.det_ids = []
@@ -115,86 +110,65 @@ class ZFTurboEvaluator(object):
         self.ann_labels = []
 
     def evaluate(self):
-        """
-        ZFTurbo's mAP calculation
-        https://github.com/ZFTurbo/Mean-Average-Precision-for-Boxes
-
-        mean_ap, average_precisions = mean_average_precision_for_boxes(anns, dets)
-
-        anns: numpy arrays of shapes (N, 6)
-        ['ImageID', 'LabelName', 'XMin', 'XMax', 'YMin', 'YMax']
-
-        dets: numpy arrays of shapes (N, 7)
-        ['ImageID', 'LabelName', 'Conf', 'XMin', 'XMax', 'YMin', 'YMax']
-
-        batch_ids: batch_size x 1
-        batch_labels: batch_size x num_boxes x 1
-        batch_boxes: batch_size x num_boxes x 4
-
-        batch_detections: batch_size x max_det_per_image x 6
-        detections: [x_min, y_min, x_max_, y_max, score, class]
-
-        """
         anns = []
         dets = []
 
+        # Annotations (Ground Truth) işleme
         for batch_ids, batch_labels, batch_boxes in zip(
             self.det_ids, self.ann_labels, self.ann_boxes
         ):
-            for i, (labels, boxes) in enumerate(
-                zip(batch_labels, batch_boxes), start=0
-            ):
-                labels = labels.detach().cpu().numpy()
-                labels = np.expand_dims(labels, axis=1)
-                boxes = boxes.detach().cpu().numpy()
-                # yxyx to xxyy
-                boxes = boxes[:, [1, 3, 0, 2]]
-                boxes /= self.image_size
-                row = np.column_stack((labels, boxes))
+            for i, (labels, boxes) in enumerate(zip(batch_labels, batch_boxes)):
+                labels_np = labels.detach().cpu().numpy().reshape(-1, 1)
+                boxes_np = boxes.detach().cpu().numpy()
+                
+                # yxyx to xxyy ve normalize (Aynen korundu)
+                boxes_np = boxes_np[:, [1, 3, 0, 2]] / self.image_size
+                
+                row = np.column_stack((labels_np, boxes_np))
                 for item in row:
-                    ids = np.array(str(batch_ids[i]), dtype=np.object_, ndmin=1)
-                    ann = np.concatenate((ids, item), axis=0)
-                    ann = np.expand_dims(ann, axis=0)
-                    anns.append(ann)
+                    # NumPy 2.0 uyumlu object array oluşturma
+                    img_id = str(batch_ids[i].item() if torch.is_tensor(batch_ids[i]) else batch_ids[i])
+                    ann = np.array([img_id, *item], dtype=object)
+                    anns.append(ann.reshape(1, -1))
 
-        anns = np.concatenate(anns, axis=0)
+        if len(anns) > 0:
+            anns = np.concatenate(anns, axis=0)
+        else:
+            return {"ZFTurbo_mAP@0.4IOU": 0.0}
 
+        # Detections (Predictions) işleme
         for batch_ids, batch_detections in zip(self.det_ids, self.det_list):
-            for i, detections in enumerate(batch_detections, start=0):
-                detections = detections.detach().cpu().numpy()
-                for item in detections:
-                    # xyxy to xxyy
-                    item = item[[5, 4, 0, 2, 1, 3]]
-                    item[2:] /= self.image_size
-                    ids = np.array(str(batch_ids[i]), dtype=np.object_, ndmin=1)
-                    det = np.concatenate((ids, item), axis=0)
-                    det = np.expand_dims(det, axis=0)
-                    dets.append(det)
+            for i, detections in enumerate(batch_detections):
+                detections_np = detections.detach().cpu().numpy()
+                for item in detections_np:
+                    # xyxy to xxyy formatı ve normalize (Orijinal indisler korundu)
+                    # [5: class, 4: score, 0: xmin, 2: xmax, 1: ymin, 3: ymax]
+                    processed_item = item[[5, 4, 0, 2, 1, 3]]
+                    processed_item[2:] /= self.image_size
+                    
+                    img_id = str(batch_ids[i].item() if torch.is_tensor(batch_ids[i]) else batch_ids[i])
+                    det = np.array([img_id, *processed_item], dtype=object)
+                    dets.append(det.reshape(1, -1))
 
-        dets = np.concatenate(dets, axis=0)
+        if len(dets) > 0:
+            dets = np.concatenate(dets, axis=0)
+        else:
+            return {"ZFTurbo_mAP@0.4IOU": 0.0}
 
-        ### average_precisions: (average_precision, num_annotations)
+        # mAP hesaplama
         mean_ap, average_precisions = mean_average_precision_for_boxes(
             anns, dets, iou_threshold=self.iou_thr, verbose=False
         )
 
-        categories = self.get_categories()
-        category_index = {}
-        for cat in categories:
-            category_index[cat["id"]] = cat
-
+        category_index = {float(cat["id"]): cat for cat in self.categories}
         metrics = {"ZFTurbo_mAP@0.4IOU": mean_ap}
         metrics_prefix = f"ZFTurbo_ByCategory/AP@{self.iou_thr}IOU/"
 
-        ### metrics contains average_precision value only
-        metrics.update(
-            {
-                metrics_prefix + category_index[float(key)]["name"]: value[0]
-                for key, value in average_precisions.items()
-            }
-        )
-        self.reset()
+        for key, value in average_precisions.items():
+            cat_name = category_index[float(key)]["name"]
+            metrics[metrics_prefix + cat_name] = value[0]
 
+        self.reset()
         return metrics
 
     def get_categories(self):
@@ -214,15 +188,7 @@ class ZFTurboEvaluator(object):
             {"id": 12, "name": "Pneumothorax"},
             {"id": 13, "name": "Pulmonary fibrosis"},
         ]
-
         if self.include_nofinding:
-            original_categories.append(
-                {"id": 14, "name": "No finding"},
-            )
+            original_categories.append({"id": 14, "name": "No finding"})
 
-        # change class label 0-index 0~13 to non-zero, 1-index 1~14
-        categories = [
-            {"id": cat["id"] + 1, "name": cat["name"]} for cat in original_categories
-        ]
-
-        return categories
+        return [{"id": cat["id"] + 1, "name": cat["name"]} for cat in original_categories]
